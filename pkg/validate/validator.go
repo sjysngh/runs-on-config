@@ -34,6 +34,25 @@ const (
 	SeverityWarning Severity = "warning"
 )
 
+// ValidateOptions contains optional validators for extended validation
+type ValidateOptions struct {
+	// InstanceFamilyValidator is an optional validator for EC2 instance families.
+	// If provided, instance family fields will be validated against AWS.
+	InstanceFamilyValidator InstanceFamilyValidator
+}
+
+// partialConfig represents the minimal structure we need to parse from runs-on.yml
+// for instance family validation. We only care about the runners section.
+type partialConfig struct {
+	Runners map[string]partialRunner `yaml:"runners"`
+}
+
+// partialRunner represents a runner configuration with only the family field.
+// The family field can be either a string or an array of strings in the YAML.
+type partialRunner struct {
+	Family interface{} `yaml:"family"` // Can be string, string with +, or []string
+}
+
 // ValidateFile validates a runs-on.yml file at the given path
 func ValidateFile(ctx context.Context, filePath string) ([]Diagnostic, error) {
 	file, err := os.Open(filePath)
@@ -46,6 +65,151 @@ func ValidateFile(ctx context.Context, filePath string) ([]Diagnostic, error) {
 	}()
 
 	return ValidateReader(ctx, file, filePath)
+}
+
+// ValidateFileWithOptions validates a runs-on.yml file with additional optional validators
+func ValidateFileWithOptions(ctx context.Context, filePath string, opts *ValidateOptions) ([]Diagnostic, error) {
+	// First, run the standard validation
+	diags, err := ValidateFile(ctx, filePath)
+	if err != nil {
+		return nil, err
+	}
+
+	// If no options provided, just return the standard validation results
+	if opts == nil {
+		return diags, nil
+	}
+
+	// If instance family validator is provided, validate instance families
+	if opts.InstanceFamilyValidator != nil {
+		instanceFamilyDiags := validateInstanceFamiliesFromFile(ctx, filePath, opts.InstanceFamilyValidator)
+		diags = append(diags, instanceFamilyDiags...)
+	}
+
+	return diags, nil
+}
+
+// validateInstanceFamiliesFromFile extracts and validates instance families from a config file.
+//
+// This function parses the YAML file using struct-based parsing for type safety and clarity.
+// It extracts the 'family' field from each runner and validates that the instance families
+// exist in the configured AWS region.
+//
+// The family field can be in three formats:
+// 1. A string like "t3.*"
+// 2. A string with + separator like "t3.*+m5.*"
+// 3. An array like ["t3.*", "m5.*"]
+func validateInstanceFamiliesFromFile(ctx context.Context, filePath string, validator InstanceFamilyValidator) []Diagnostic {
+	var diags []Diagnostic
+
+	// Read the YAML file
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		diags = append(diags, Diagnostic{
+			Path:     filePath,
+			Message:  fmt.Sprintf("Failed to read file for instance family validation: %v", err),
+			Severity: SeverityError,
+		})
+		return diags
+	}
+
+	// Parse YAML into our struct - this is more type-safe than map[string]interface{}
+	var config partialConfig
+	if err := yaml.Unmarshal(data, &config); err != nil {
+		diags = append(diags, Diagnostic{
+			Path:     filePath,
+			Message:  fmt.Sprintf("Failed to parse YAML for instance family validation: %v", err),
+			Severity: SeverityError,
+		})
+		return diags
+	}
+
+	// If no runners defined, nothing to validate
+	if len(config.Runners) == 0 {
+		return diags
+	}
+
+	// Iterate through each runner and validate its family field
+	for runnerName, runnerSpec := range config.Runners {
+		// Skip if no family field is defined
+		if runnerSpec.Family == nil {
+			continue
+		}
+
+		// Extract families - handles string, string with +, or []string
+		families := extractFamilies(runnerSpec.Family)
+
+		// Validate each family pattern
+		for _, familyPattern := range families {
+			family := extractInstanceFamily(familyPattern)
+			if family == "" {
+				continue
+			}
+
+			// Call AWS API to validate the instance family
+			exists, err := validator.ValidateInstanceFamily(ctx, family)
+			if err != nil {
+				// Network/API errors should be treated as errors since we can't validate
+				diags = append(diags, Diagnostic{
+					Path:     filePath,
+					Message:  fmt.Sprintf("Failed to validate instance family %q for runner %q: %v", family, runnerName, err),
+					Severity: SeverityError,
+				})
+			} else if !exists {
+				// Invalid instance family is definitely an error
+				diags = append(diags, Diagnostic{
+					Path:     filePath,
+					Message:  fmt.Sprintf("Instance family %q for runner %q does not exist in the configured AWS region", family, runnerName),
+					Severity: SeverityError,
+				})
+			}
+		}
+	}
+
+	return diags
+}
+
+// extractFamilies converts the family field value into a slice of family patterns
+// Handles: string, string with +, or array
+func extractFamilies(familyRaw interface{}) []string {
+	switch v := familyRaw.(type) {
+	case string:
+		// Handle "t3.*" or "t3.*+m5.*"
+		if strings.Contains(v, "+") {
+			return strings.Split(v, "+")
+		}
+		return []string{v}
+	case []interface{}:
+		// Handle ["t3.*", "m5.*"]
+		families := make([]string, 0, len(v))
+		for _, item := range v {
+			if str, ok := item.(string); ok {
+				families = append(families, str)
+			}
+		}
+		return families
+	default:
+		return nil
+	}
+}
+
+// extractInstanceFamily extracts the instance family from a family pattern
+// Examples:
+//
+//	"t3.*" -> "t3"
+//	"m5" -> "m5"
+//	"c5.*" -> "c5"
+func extractInstanceFamily(pattern string) string {
+	// Remove ".*" suffix if present
+	family := strings.TrimSuffix(pattern, ".*")
+
+	// Remove any other wildcard characters
+	family = strings.TrimSuffix(family, "*")
+
+	// Trim whitespace
+	family = strings.TrimSpace(family)
+
+	return family
 }
 
 // ValidateReader validates YAML content from a reader
